@@ -1,0 +1,93 @@
+name: YouTube Live Streamer
+
+on:
+  workflow_dispatch:
+    inputs:
+      custom_video_url:
+        description: 'Opsional: URL Video baru (Kosongkan jika menggunakan Secret VIDEO_URL)'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  live_stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360 # 6 jam streaming nonstop
+
+    steps:
+      - name: Validasi Secrets
+        env:
+          VIDEO_URL: ${{ secrets.VIDEO_URL }}
+          STREAM_KEY: ${{ secrets.YOUTUBE_STREAM_KEY }}
+        run: |
+          if [ -z "$STREAM_KEY" ]; then
+            echo "::error::Secret YOUTUBE_STREAM_KEY belum diset di Repository Settings -> Secrets!"
+            exit 1
+          fi
+          if [ -z "$VIDEO_URL" ] && [ -z "${{ inputs.custom_video_url }}" ]; then
+            echo "::error::Secret VIDEO_URL belum diset di Repository Settings -> Secrets!"
+            exit 1
+          fi
+
+      - name: Install FFmpeg & Tools Unduh
+        run: |
+          sudo apt update > /dev/null 2>&1
+          sudo DEBIAN_FRONTEND=noninteractive apt install -y ffmpeg curl python3-pip > /dev/null 2>&1
+          python3 -m pip install --break-system-packages gdown > /dev/null 2>&1
+
+      - name: Unduh File Video Secara Rahasia
+        env:
+          SECRET_URL: ${{ secrets.VIDEO_URL }}
+        run: |
+          # Ambil URL dari input (jika diisi) atau dari Secret VIDEO_URL
+          TARGET_URL="${{ inputs.custom_video_url }}"
+          if [ -z "$TARGET_URL" ]; then
+            TARGET_URL="$SECRET_URL"
+          fi
+
+          echo "Sedang mengunduh file video ke server..."
+
+          # Unduh secara senyap tanpa mencetak URL atau ID ke log
+          if echo "$TARGET_URL" | grep -q "drive.google.com"; then
+            FILE_ID=$(echo "$TARGET_URL" | sed -n 's/.*\/d\/\([^\/]*\).*/\1/p')
+            if [ -z "$FILE_ID" ]; then
+              FILE_ID=$(echo "$TARGET_URL" | sed -n 's/.*id=\([^&]*\).*/\1/p')
+            fi
+
+            # Unduh diam-diam tanpa memunculkan link di log
+            curl -sS -L -o stream_video.mp4 "https://drive.usercontent.google.com/download?id=${FILE_ID}&export=download" > /dev/null 2>&1
+            
+            # Fallback gdown diam-diam jika diperlukan
+            if [ ! -s stream_video.mp4 ] || [ $(wc -c < stream_video.mp4) -lt 1000000 ]; then
+              gdown "$FILE_ID" -O stream_video.mp4 -q > /dev/null 2>&1
+            fi
+          else
+            curl -sS -L -o stream_video.mp4 "$TARGET_URL" > /dev/null 2>&1
+          fi
+
+          # Validasi file video tanpa membocorkan isi/link ke log
+          if [ ! -s stream_video.mp4 ] || ! ffprobe -v error stream_video.mp4; then
+            echo "::error::File video gagal diunduh atau tidak valid! Pastikan link di Secret VIDEO_URL berstatus 'Anyone with the link'."
+            exit 1
+          fi
+
+          echo "Video berhasil diunduh dan terverifikasi! Ukuran: $(ls -lh stream_video.mp4 | awk '{print $5}')"
+
+      - name: Mulai Live Streaming ke YouTube (1080x1920 @ 60 FPS HD Quality)
+        env:
+          STREAM_KEY: ${{ secrets.YOUTUBE_STREAM_KEY }}
+        run: |
+          echo "Memulai siaran langsung ke YouTube dengan resolusi 1080x1920 @ 60 FPS..."
+          # Setelan kualitas tinggi untuk YouTube Live:
+          # -s 1080x1920 : Resolusi Full HD vertikal
+          # -r 60 -g 120 : 60 FPS stabil dengan GOP interval 2 detik (standar YouTube 60fps)
+          # -b:v 6000k   : Bitrate video 6 Mbps untuk gambar sangat jernih dan tajam
+          # -b:a 192k    : Audio AAC kualitas tinggi 192 kbps 48000 Hz
+          ffmpeg -hide_banner -loglevel error \
+            -re -stream_loop -1 -i stream_video.mp4 \
+            -vf "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2" \
+            -c:v libx264 -preset veryfast -r 60 -g 120 \
+            -b:v 6000k -maxrate 6500k -bufsize 12000k \
+            -pix_fmt yuv420p \
+            -c:a aac -b:a 192k -ar 48000 \
+            -f flv "rtmp://a.rtmp.youtube.com/live2/$STREAM_KEY"
